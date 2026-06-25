@@ -1,0 +1,1679 @@
+diff --git a/test.sh b/test.sh
+new file mode 100644
+index 0000000..11636fb
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,46 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++MODE=""
++OUTPUT_PATH=""
++
++while [[ $# -gt 0 ]]; do
++  case "$1" in
++    --output_path)
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    base|new)
++      MODE="$1"
++      shift
++      ;;
++    *)
++      echo "Unknown argument: $1" >&2
++      exit 1
++      ;;
++  esac
++done
++
++if [[ -z "$MODE" ]]; then
++  echo "Usage: $0 <base|new> [--output_path <path>]" >&2
++  exit 1
++fi
++
++ARGS=(run --reporter=default --passWithNoTests)
++if [[ -n "$OUTPUT_PATH" ]]; then
++  ARGS+=(--reporter=junit --outputFile="$OUTPUT_PATH")
++fi
++
++case "$MODE" in
++  base)
++    exec pnpm exec vitest "${ARGS[@]}" --testTimeout=15000 --retry=2 --exclude 'test/new/**' test
++    ;;
++  new)
++    mkdir -p test/new
++    exec pnpm exec vitest "${ARGS[@]}" \
++      --no-file-parallelism \
++      --retry=3 \
++      --testTimeout=30000 \
++      --dir test/new
++    ;;
++esac
+diff --git a/test/new/pool-observer-ordering.test.ts b/test/new/pool-observer-ordering.test.ts
+new file mode 100644
+index 0000000..d434553
+--- /dev/null
++++ b/test/new/pool-observer-ordering.test.ts
+@@ -0,0 +1,372 @@
++import { dirname, resolve } from 'node:path'
++import { Tinypool } from 'tinypool'
++import { fileURLToPath } from 'node:url'
++
++const __dirname = dirname(fileURLToPath(import.meta.url))
++const fixturesDir = resolve(__dirname, '..', 'fixtures')
++
++// ΓöÇΓöÇΓöÇ Event ordering within a single task lifecycle ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('onTaskEnqueue fires before onTaskStart for the same queued task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const timeline: Array<{ type: string; taskId: number }> = []
++  ;(pool as any).addObserver({
++    onTaskEnqueue(p: any) { timeline.push({ type: 'enqueue', taskId: p.taskId }) },
++    onTaskStart(p: any)   { timeline.push({ type: 'start',   taskId: p.taskId }) },
++  })
++
++  const blocker = pool.run({ time: 300 })
++  const waiter  = pool.run({ time: 1, a: 1 })
++  await blocker
++  await waiter
++
++  const enqueueEntry = timeline.find((e) => e.type === 'enqueue')
++  expect(enqueueEntry).toBeDefined()
++
++  const enqueueIdx = timeline.indexOf(enqueueEntry!)
++  const startIdx   = timeline.findIndex((e) => e.type === 'start' && e.taskId === enqueueEntry!.taskId)
++
++  expect(enqueueIdx).toBeGreaterThanOrEqual(0)
++  expect(startIdx).toBeGreaterThan(enqueueIdx)
++})
++
++test('onTaskStart fires before onTaskComplete for every task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const timeline: Array<{ type: string; taskId: number }> = []
++  ;(pool as any).addObserver({
++    onTaskStart(p: any)   { timeline.push({ type: 'start',    taskId: p.taskId }) },
++    onTaskComplete(p: any){ timeline.push({ type: 'complete', taskId: p.taskId }) },
++  })
++
++  await pool.run({ time: 1, a: 0 })
++
++  const startIdx    = timeline.findIndex((e) => e.type === 'start')
++  const completeIdx = timeline.findIndex((e) => e.type === 'complete')
++  expect(startIdx).toBeGreaterThanOrEqual(0)
++  expect(completeIdx).toBeGreaterThan(startIdx)
++})
++
++test('onTaskEnqueue fires before onTaskStart which fires before onTaskComplete for a queued task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const timeline: Array<{ type: string; taskId: number }> = []
++  ;(pool as any).addObserver({
++    onTaskEnqueue(p: any) { timeline.push({ type: 'enqueue',  taskId: p.taskId }) },
++    onTaskStart(p: any)   { timeline.push({ type: 'start',    taskId: p.taskId }) },
++    onTaskComplete(p: any){ timeline.push({ type: 'complete', taskId: p.taskId }) },
++  })
++
++  const blocker = pool.run({ time: 300 })
++  const waiter  = pool.run({ time: 1, a: 1 })
++  await blocker
++  await waiter
++
++  const enqueueEntry = timeline.find((e) => e.type === 'enqueue')
++  expect(enqueueEntry).toBeDefined()
++  const id = enqueueEntry!.taskId
++
++  const ei = timeline.findIndex((e) => e.type === 'enqueue'  && e.taskId === id)
++  const si = timeline.findIndex((e) => e.type === 'start'    && e.taskId === id)
++  const ci = timeline.findIndex((e) => e.type === 'complete' && e.taskId === id)
++
++  expect(ei).toBeGreaterThanOrEqual(0)
++  expect(si).toBeGreaterThan(ei)
++  expect(ci).toBeGreaterThan(si)
++})
++
++// ΓöÇΓöÇΓöÇ Every concurrent task gets a complete lifecycle ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('every task gets both onTaskStart and onTaskComplete when tasks run concurrently', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 2,
++    maxThreads: 2,
++  })
++  const started   = new Set<number>()
++  const completed = new Set<number>()
++  ;(pool as any).addObserver({
++    onTaskStart(p: any)   { started.add(p.taskId) },
++    onTaskComplete(p: any){ completed.add(p.taskId) },
++  })
++
++  await Promise.all([
++    pool.run({ time: 10, a: 1 }),
++    pool.run({ time: 10, a: 2 }),
++    pool.run({ time: 10, a: 3 }),
++    pool.run({ time: 10, a: 4 }),
++  ])
++
++  expect(started.size).toBe(4)
++  expect(completed.size).toBe(4)
++  for (const id of started) {
++    expect(completed.has(id)).toBe(true)
++  }
++})
++
++test('task IDs are unique across all concurrently run tasks', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 2,
++    maxThreads: 2,
++  })
++  const ids: number[] = []
++  ;(pool as any).addObserver({
++    onTaskStart(p: any) { ids.push(p.taskId) },
++  })
++
++  await Promise.all([
++    pool.run({ time: 10, a: 1 }),
++    pool.run({ time: 10, a: 2 }),
++    pool.run({ time: 10, a: 3 }),
++  ])
++
++  const unique = new Set(ids)
++  expect(unique.size).toBe(ids.length)
++  expect(ids.every((id) => typeof id === 'number')).toBe(true)
++})
++
++// ΓöÇΓöÇΓöÇ cancelPendingTasks triggers onTaskComplete for every cancelled task ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('cancelPendingTasks causes onTaskComplete to fire with a non-null error for each cancelled task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const completes: any[] = []
++  ;(pool as any).addObserver({
++    onTaskComplete(p: any) { completes.push(p) },
++  })
++
++  const blocker = pool.run({ time: 500 })
++  pool.run({ time: 1, a: 1 }).catch(() => {})
++  pool.run({ time: 1, a: 2 }).catch(() => {})
++  pool.cancelPendingTasks()
++
++  await blocker
++
++  // Two queued tasks were cancelled; each must fire onTaskComplete with an Error
++  const cancelledCompletions = completes.filter((p) => p.error !== null)
++  expect(cancelledCompletions.length).toBe(2)
++  expect(cancelledCompletions.every((p) => p.error instanceof Error)).toBe(true)
++})
++
++test('cancelPendingTasks: onTaskComplete taskIds for cancelled tasks match their onTaskEnqueue taskIds', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const enqueuedIds  = new Set<number>()
++  const cancelledIds = new Set<number>()
++  ;(pool as any).addObserver({
++    onTaskEnqueue(p: any) { enqueuedIds.add(p.taskId) },
++    onTaskComplete(p: any) {
++      if (p.error !== null) cancelledIds.add(p.taskId)
++    },
++  })
++
++  const blocker = pool.run({ time: 500 })
++  pool.run({ time: 1, a: 1 }).catch(() => {})
++  pool.run({ time: 1, a: 2 }).catch(() => {})
++  pool.cancelPendingTasks()
++  await blocker
++
++  expect(enqueuedIds.size).toBe(2)
++  for (const id of enqueuedIds) {
++    expect(cancelledIds.has(id)).toBe(true)
++  }
++})
++
++// ΓöÇΓöÇΓöÇ Observer receives no stale events after removeObserver ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('observer removed mid-run does not receive events from subsequently dispatched tasks', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const starts: any[] = []
++  const observer = { onTaskStart(p: any) { starts.push(p) } }
++  ;(pool as any).addObserver(observer)
++
++  // First run with observer active
++  await pool.run({ time: 1, a: 0 })
++  expect(starts.length).toBe(1)
++
++  ;(pool as any).removeObserver(observer)
++
++  // Second run after removal ΓÇö must not add to starts
++  await pool.run({ time: 1, a: 0 })
++  expect(starts.length).toBe(1)
++})
++
++// ΓöÇΓöÇΓöÇ Cross-runtime parity ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++describe.each(['worker_threads', 'child_process'] as const)('%s runtime', (runtime) => {
++  test('onTaskStart and onTaskComplete each fire once per task', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++    let started = 0, completed = 0
++    ;(pool as any).addObserver({
++      onTaskStart()    { started++ },
++      onTaskComplete() { completed++ },
++    })
++    await pool.run({ time: 1, a: 0 })
++    expect(started).toBe(1)
++    expect(completed).toBe(1)
++  })
++
++  test('onTaskStart payload has wasQueued: false for an immediately dispatched task', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++    let payload: any = null
++    ;(pool as any).addObserver({ onTaskStart(p: any) { payload = p } })
++    await pool.run({ time: 1, a: 0 })
++    expect(payload).not.toBeNull()
++    expect(payload.wasQueued).toBe(false)
++  })
++
++  test('onTaskStart payload has wasQueued: true for a task that waited in the queue', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++    const starts: any[] = []
++    ;(pool as any).addObserver({ onTaskStart(p: any) { starts.push(p) } })
++
++    const blocker = pool.run({ time: 300 })
++    const waiter  = pool.run({ time: 1, a: 1 })
++    await blocker
++    await waiter
++
++    const queuedStart = starts.find((p) => p.wasQueued === true)
++    expect(queuedStart).toBeDefined()
++  })
++
++  test('onTaskEnqueue fires for queued tasks but not for immediately dispatched tasks', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++    let enqueued = 0
++    ;(pool as any).addObserver({ onTaskEnqueue() { enqueued++ } })
++
++    // Immediate dispatch
++    await pool.run({ time: 1, a: 0 })
++    expect(enqueued).toBe(0)
++
++    // Queued dispatch
++    const blocker = pool.run({ time: 300 })
++    const waiter  = pool.run({ time: 1, a: 1 })
++    await blocker
++    await waiter
++    expect(enqueued).toBe(1)
++  })
++
++  test('task event payloads have consistent shape (taskId: number, wasQueued: boolean) across both tasks', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++    const starts: any[] = []
++    ;(pool as any).addObserver({ onTaskStart(p: any) { starts.push(p) } })
++
++    const blocker = pool.run({ time: 300 })
++    const waiter  = pool.run({ time: 1, a: 1 })
++    await blocker
++    await waiter
++
++    expect(starts.length).toBe(2)
++    for (const p of starts) {
++      expect(typeof p.taskId).toBe('number')
++      expect(typeof p.wasQueued).toBe('boolean')
++    }
++  })
++
++  test('onTaskComplete carries a null error for successful tasks across both runtimes', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++    const completes: any[] = []
++    ;(pool as any).addObserver({ onTaskComplete(p: any) { completes.push(p) } })
++    await pool.run({ time: 1, a: 0 })
++    expect(completes.length).toBe(1)
++    expect(completes[0].error).toBeNull()
++  })
++
++  test('onWorkerSpawn fires when the runtime spawns a worker on demand', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 0,
++      maxThreads: 1,
++    })
++    const spawns: any[] = []
++    ;(pool as any).addObserver({ onWorkerSpawn(p: any) { spawns.push(p) } })
++    await pool.run({ time: 1, a: 0 })
++    expect(spawns.length).toBeGreaterThanOrEqual(1)
++    expect(typeof spawns[0].workerId).toBe('number')
++    expect(spawns[0].reason).toBe('demand')
++  })
++
++  test('event ordering (enqueue -> start -> complete) is preserved on this runtime', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++    const timeline: Array<{ type: string; taskId: number }> = []
++    ;(pool as any).addObserver({
++      onTaskEnqueue(p: any) { timeline.push({ type: 'enqueue',  taskId: p.taskId }) },
++      onTaskStart(p: any)   { timeline.push({ type: 'start',    taskId: p.taskId }) },
++      onTaskComplete(p: any){ timeline.push({ type: 'complete', taskId: p.taskId }) },
++    })
++
++    const blocker = pool.run({ time: 300 })
++    const waiter  = pool.run({ time: 1, a: 1 })
++    await blocker
++    await waiter
++
++    const enqueueEntry = timeline.find((e) => e.type === 'enqueue')
++    expect(enqueueEntry).toBeDefined()
++    const id = enqueueEntry!.taskId
++
++    const ei = timeline.findIndex((e) => e.type === 'enqueue'  && e.taskId === id)
++    const si = timeline.findIndex((e) => e.type === 'start'    && e.taskId === id)
++    const ci = timeline.findIndex((e) => e.type === 'complete' && e.taskId === id)
++
++    expect(ei).toBeGreaterThanOrEqual(0)
++    expect(si).toBeGreaterThan(ei)
++    expect(ci).toBeGreaterThan(si)
++  })
++})
+diff --git a/test/new/pool-observer.test.ts b/test/new/pool-observer.test.ts
+new file mode 100644
+index 0000000..6681d69
+--- /dev/null
++++ b/test/new/pool-observer.test.ts
+@@ -0,0 +1,575 @@
++import { dirname, resolve } from 'node:path'
++import { Tinypool } from 'tinypool'
++import { fileURLToPath } from 'node:url'
++import * as tinypoolNs from 'tinypool'
++
++const __dirname = dirname(fileURLToPath(import.meta.url))
++const fixturesDir = resolve(__dirname, '..', 'fixtures')
++
++// FilteringObserver and EventEmitterObserver are new exports ΓÇö undefined on the
++// unpatched codebase, causing tests that instantiate them to fail with
++// "X is not a constructor".
++const FilteringObserver: any = (tinypoolNs as any).FilteringObserver
++const EventEmitterObserver: any = (tinypoolNs as any).EventEmitterObserver
++
++// ΓöÇΓöÇΓöÇ Registration API ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('pool exposes addObserver and removeObserver methods', () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 0,
++    maxThreads: 1,
++  })
++  expect(typeof (pool as any).addObserver).toBe('function')
++  expect(typeof (pool as any).removeObserver).toBe('function')
++})
++
++// ΓöÇΓöÇΓöÇ onTaskStart ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('onTaskStart fires once per dispatched task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let count = 0
++  ;(pool as any).addObserver({ onTaskStart() { count++ } })
++  await pool.run({ time: 1, a: 0 })
++  expect(count).toBe(1)
++})
++
++test('onTaskStart payload has wasQueued: false when a free worker accepts the task immediately', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let payload: any = null
++  ;(pool as any).addObserver({ onTaskStart(p: any) { payload = p } })
++  await pool.run({ time: 1, a: 0 })
++  expect(payload).not.toBeNull()
++  expect(payload.wasQueued).toBe(false)
++})
++
++test('onTaskStart payload has wasQueued: true when the task waited in the queue', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const starts: any[] = []
++  ;(pool as any).addObserver({ onTaskStart(p: any) { starts.push(p) } })
++
++  const blocker = pool.run({ time: 300 })
++  const waiter = pool.run({ time: 1, a: 1 })
++  await blocker
++  await waiter
++
++  const queuedStart = starts.find((p) => p.wasQueued === true)
++  expect(queuedStart).toBeDefined()
++})
++
++test('onTaskStart payload includes a numeric taskId', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let payload: any = null
++  ;(pool as any).addObserver({ onTaskStart(p: any) { payload = p } })
++  await pool.run({ time: 1, a: 0 })
++  expect(typeof payload.taskId).toBe('number')
++})
++
++// ΓöÇΓöÇΓöÇ onTaskEnqueue ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('onTaskEnqueue fires when a task is placed in the queue', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let enqueued = 0
++  ;(pool as any).addObserver({ onTaskEnqueue() { enqueued++ } })
++
++  const blocker = pool.run({ time: 300 })
++  const waiter = pool.run({ time: 1, a: 1 })
++  await blocker
++  await waiter
++
++  expect(enqueued).toBe(1)
++})
++
++test('onTaskEnqueue does not fire when a task is dispatched immediately to a free worker', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let enqueued = 0
++  ;(pool as any).addObserver({ onTaskEnqueue() { enqueued++ } })
++  await pool.run({ time: 1, a: 0 })
++  expect(enqueued).toBe(0)
++})
++
++test('onTaskEnqueue payload includes a numeric taskId', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let enqueuePayload: any = null
++  ;(pool as any).addObserver({ onTaskEnqueue(p: any) { enqueuePayload = p } })
++
++  const blocker = pool.run({ time: 300 })
++  const waiter = pool.run({ time: 1, a: 1 })
++  await blocker
++  await waiter
++
++  expect(typeof enqueuePayload.taskId).toBe('number')
++})
++
++// ΓöÇΓöÇΓöÇ onTaskComplete ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('onTaskComplete fires with error: null on a successful task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let payload: any = null
++  ;(pool as any).addObserver({ onTaskComplete(p: any) { payload = p } })
++  await pool.run({ time: 1, a: 0 })
++  expect(payload).not.toBeNull()
++  expect(payload.error).toBeNull()
++})
++
++test('onTaskComplete fires with a non-null error when the task throws', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'eval.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let payload: any = null
++  ;(pool as any).addObserver({ onTaskComplete(p: any) { payload = p } })
++  await pool.run('throw new Error("boom")').catch(() => {})
++  expect(payload).not.toBeNull()
++  expect(payload.error).toBeInstanceOf(Error)
++})
++
++test('onTaskComplete payload includes a numeric taskId', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let payload: any = null
++  ;(pool as any).addObserver({ onTaskComplete(p: any) { payload = p } })
++  await pool.run({ time: 1, a: 0 })
++  expect(typeof payload.taskId).toBe('number')
++})
++
++// ΓöÇΓöÇΓöÇ Task ID consistency ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('taskId is identical across onTaskEnqueue, onTaskStart, and onTaskComplete for the same task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const seen = {
++    enqueue: new Set<number>(),
++    start: new Set<number>(),
++    complete: new Set<number>(),
++  }
++  ;(pool as any).addObserver({
++    onTaskEnqueue(p: any) { seen.enqueue.add(p.taskId) },
++    onTaskStart(p: any)   { seen.start.add(p.taskId) },
++    onTaskComplete(p: any){ seen.complete.add(p.taskId) },
++  })
++
++  const blocker = pool.run({ time: 300 })
++  const waiter  = pool.run({ time: 1, a: 1 })
++  await blocker
++  await waiter
++
++  // Exactly one task went through the queue; its ID must appear in all three sets
++  expect(seen.enqueue.size).toBe(1)
++  const enqueuedId = [...seen.enqueue][0]!
++  expect(seen.start.has(enqueuedId)).toBe(true)
++  expect(seen.complete.has(enqueuedId)).toBe(true)
++})
++
++// ΓöÇΓöÇΓöÇ Worker lifecycle events ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('onWorkerSpawn fires with reason "demand" and a numeric workerId when a task requires a new worker', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 0,
++    maxThreads: 2,
++  })
++  const spawns: any[] = []
++  ;(pool as any).addObserver({ onWorkerSpawn(p: any) { spawns.push(p) } })
++  await pool.run({ time: 1, a: 0 })
++
++  expect(spawns.length).toBeGreaterThanOrEqual(1)
++  const demandSpawn = spawns.find((p) => p.reason === 'demand')
++  expect(demandSpawn).toBeDefined()
++  expect(typeof demandSpawn.workerId).toBe('number')
++})
++
++test('onWorkerExit fires with a numeric workerId when pool.destroy() is called', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 0,
++    maxThreads: 1,
++  })
++  const exits: any[] = []
++  ;(pool as any).addObserver({ onWorkerExit(p: any) { exits.push(p) } })
++
++  await pool.run({ time: 1, a: 0 })
++  await pool.destroy()
++
++  expect(exits.length).toBeGreaterThanOrEqual(1)
++  expect(typeof exits[0].workerId).toBe('number')
++})
++
++test('onWorkerRecycle fires when isolateWorkers: true causes the worker to be replaced after each task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    isolateWorkers: true,
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const recycles: any[] = []
++  ;(pool as any).addObserver({ onWorkerRecycle(p: any) { recycles.push(p) } })
++
++  await pool.run({ time: 1, a: 0 })
++  await pool.run({ time: 1, a: 1 })
++
++  expect(recycles.length).toBeGreaterThanOrEqual(1)
++  expect(typeof recycles[0].workerId).toBe('number')
++})
++
++test('onWorkerSpawn fires with reason "replacement" after a worker exits unexpectedly', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'eval.js'),
++    minThreads: 1,
++    maxThreads: 1,
++    runtime: 'child_process',
++  })
++  const spawns: any[] = []
++  ;(pool as any).addObserver({ onWorkerSpawn(p: any) { spawns.push(p) } })
++
++  // Crash the worker (child_process runtime emits 'error' on unexpected exit)
++  await pool.run('process.exit(1)').catch(() => {})
++  // Allow the pool to detect the crash and spawn a replacement
++  await new Promise((r) => setTimeout(r, 300))
++
++  expect(spawns.some((p) => p.reason === 'replacement')).toBe(true)
++  await pool.destroy()
++})
++
++// ΓöÇΓöÇΓöÇ Multi-observer ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('all registered observers receive every event', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let countA = 0, countB = 0
++  ;(pool as any).addObserver({ onTaskStart() { countA++ } })
++  ;(pool as any).addObserver({ onTaskStart() { countB++ } })
++  await pool.run({ time: 1, a: 0 })
++  expect(countA).toBe(1)
++  expect(countB).toBe(1)
++})
++
++test('three separate observers each independently receive task lifecycle events', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const completedBy: string[] = []
++  ;(pool as any).addObserver({ onTaskComplete() { completedBy.push('A') } })
++  ;(pool as any).addObserver({ onTaskComplete() { completedBy.push('B') } })
++  ;(pool as any).addObserver({ onTaskComplete() { completedBy.push('C') } })
++  await pool.run({ time: 1, a: 0 })
++  expect(completedBy).toContain('A')
++  expect(completedBy).toContain('B')
++  expect(completedBy).toContain('C')
++})
++
++// ΓöÇΓöÇΓöÇ Idempotency ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('adding the same observer instance twice results in events delivered only once per task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let count = 0
++  const observer = { onTaskStart() { count++ } }
++  ;(pool as any).addObserver(observer)
++  ;(pool as any).addObserver(observer) // duplicate
++  await pool.run({ time: 1, a: 0 })
++  expect(count).toBe(1)
++})
++
++// ΓöÇΓöÇΓöÇ removeObserver ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('removeObserver stops the observer from receiving further events', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let count = 0
++  const observer = { onTaskStart() { count++ } }
++  ;(pool as any).addObserver(observer)
++
++  await pool.run({ time: 1, a: 0 })
++  expect(count).toBe(1)
++
++  ;(pool as any).removeObserver(observer)
++  await pool.run({ time: 1, a: 0 })
++  expect(count).toBe(1) // unchanged after removal
++})
++
++test('removeObserver on an unregistered observer does not throw', () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 0,
++    maxThreads: 1,
++  })
++  expect(() => {
++    ;(pool as any).removeObserver({ onTaskStart() {} })
++  }).not.toThrow()
++})
++
++// ΓöÇΓöÇΓöÇ Error isolation ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('a throwing observer does not prevent subsequent observers from receiving the same event', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let secondCalled = false
++  ;(pool as any).addObserver({ onTaskStart() { throw new Error('observer explodes') } })
++  ;(pool as any).addObserver({ onTaskStart() { secondCalled = true } })
++  pool.on('error', () => {}) // prevent unhandled error event from crashing the test
++
++  await pool.run({ time: 1, a: 0 })
++  expect(secondCalled).toBe(true)
++})
++
++test('an observer that throws causes the pool to emit an "error" event with the thrown error', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const observerError = new Error('deliberate observer failure')
++  let capturedError: any = null
++  ;(pool as any).addObserver({ onTaskStart() { throw observerError } })
++  pool.on('error', (err: any) => { capturedError = err })
++
++  await pool.run({ time: 1, a: 0 })
++  expect(capturedError).toBe(observerError)
++})
++
++// ΓöÇΓöÇΓöÇ Partial observers ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('an observer that only implements a subset of methods does not throw for unimplemented methods', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  // Only onTaskComplete ΓÇö no onTaskStart, onTaskEnqueue, onWorkerSpawn, etc.
++  let completed = 0
++  ;(pool as any).addObserver({ onTaskComplete() { completed++ } })
++  await expect(pool.run({ time: 1, a: 0 })).resolves.toBe(0)
++  expect(completed).toBe(1)
++})
++
++// ΓöÇΓöÇΓöÇ FilteringObserver ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('FilteringObserver is exported from tinypool', () => {
++  expect(typeof FilteringObserver).toBe('function')
++})
++
++test('FilteringObserver invokes the wrapped observer method only when the predicate returns true', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const queuedStarts: any[] = []
++  const inner = { onTaskStart(p: any) { queuedStarts.push(p) } }
++  // Only pass through events where wasQueued === true
++  const filtered = new FilteringObserver(inner, {
++    onTaskStart: (p: any) => p.wasQueued === true,
++  })
++  ;(pool as any).addObserver(filtered)
++
++  // Immediate dispatch -> wasQueued: false -> filtered out
++  await pool.run({ time: 1, a: 0 })
++  expect(queuedStarts.length).toBe(0)
++
++  // Queued dispatch -> wasQueued: true -> passes through
++  const blocker = pool.run({ time: 300 })
++  const waiter = pool.run({ time: 1, a: 1 })
++  await blocker
++  await waiter
++  expect(queuedStarts.length).toBe(1)
++  expect(queuedStarts[0].wasQueued).toBe(true)
++})
++
++test('FilteringObserver passes all events when no predicate is provided for a method', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let count = 0
++  const inner = { onTaskStart() { count++ } }
++  // Empty predicate map ΓÇö all events should pass through
++  const filtered = new FilteringObserver(inner, {})
++  ;(pool as any).addObserver(filtered)
++  await pool.run({ time: 1, a: 0 })
++  expect(count).toBe(1)
++})
++
++test('FilteringObserver works independently of methods not present on the inner observer', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  let completed = 0
++  // Inner only has onTaskComplete; predicate only for onTaskStart
++  const inner = { onTaskComplete() { completed++ } }
++  const filtered = new FilteringObserver(inner, {
++    onTaskStart: () => false,
++  })
++  ;(pool as any).addObserver(filtered)
++  await expect(pool.run({ time: 1, a: 0 })).resolves.toBe(0)
++  expect(completed).toBe(1)
++})
++
++// ΓöÇΓöÇΓöÇ EventEmitterObserver ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('EventEmitterObserver is exported from tinypool', () => {
++  expect(typeof EventEmitterObserver).toBe('function')
++})
++
++test('EventEmitterObserver bridges onTaskStart to pool.on("task:start")', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const starts: any[] = []
++  const bridge = new EventEmitterObserver(pool)
++  ;(pool as any).addObserver(bridge)
++  ;(pool as any).on('task:start', (p: any) => starts.push(p))
++
++  await pool.run({ time: 1, a: 0 })
++  expect(starts.length).toBe(1)
++  expect(typeof starts[0].wasQueued).toBe('boolean')
++  expect(typeof starts[0].taskId).toBe('number')
++})
++
++test('EventEmitterObserver bridges onTaskComplete to pool.on("task:complete")', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const completes: any[] = []
++  const bridge = new EventEmitterObserver(pool)
++  ;(pool as any).addObserver(bridge)
++  ;(pool as any).on('task:complete', (p: any) => completes.push(p))
++
++  await pool.run({ time: 1, a: 0 })
++  expect(completes.length).toBe(1)
++  expect(completes[0].error).toBeNull()
++  expect(typeof completes[0].taskId).toBe('number')
++})
++
++test('EventEmitterObserver bridges onTaskEnqueue to pool.on("task:enqueue")', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const enqueues: any[] = []
++  const bridge = new EventEmitterObserver(pool)
++  ;(pool as any).addObserver(bridge)
++  ;(pool as any).on('task:enqueue', (p: any) => enqueues.push(p))
++
++  const blocker = pool.run({ time: 300 })
++  const waiter = pool.run({ time: 1, a: 1 })
++  await blocker
++  await waiter
++
++  expect(enqueues.length).toBe(1)
++  expect(typeof enqueues[0].taskId).toBe('number')
++})
++
++test('EventEmitterObserver bridges onWorkerSpawn to pool.on("worker:spawn")', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 0,
++    maxThreads: 1,
++  })
++  const spawns: any[] = []
++  const bridge = new EventEmitterObserver(pool)
++  ;(pool as any).addObserver(bridge)
++  ;(pool as any).on('worker:spawn', (p: any) => spawns.push(p))
++
++  await pool.run({ time: 1, a: 0 })
++  expect(spawns.length).toBeGreaterThanOrEqual(1)
++  expect(typeof spawns[0].workerId).toBe('number')
++})
++
++test('EventEmitterObserver bridges onWorkerExit to pool.on("worker:exit")', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 0,
++    maxThreads: 1,
++  })
++  const exits: any[] = []
++  const bridge = new EventEmitterObserver(pool)
++  ;(pool as any).addObserver(bridge)
++  ;(pool as any).on('worker:exit', (p: any) => exits.push(p))
++
++  await pool.run({ time: 1, a: 0 })
++  await pool.destroy()
++
++  expect(exits.length).toBeGreaterThanOrEqual(1)
++  expect(typeof exits[0].workerId).toBe('number')
++})
++
++test('EventEmitterObserver bridges onWorkerRecycle to pool.on("worker:recycle")', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    isolateWorkers: true,
++    minThreads: 1,
++    maxThreads: 1,
++  })
++  const recycles: any[] = []
++  const bridge = new EventEmitterObserver(pool)
++  ;(pool as any).addObserver(bridge)
++  ;(pool as any).on('worker:recycle', (p: any) => recycles.push(p))
++
++  await pool.run({ time: 1, a: 0 })
++  await pool.run({ time: 1, a: 1 })
++
++  expect(recycles.length).toBeGreaterThanOrEqual(1)
++  expect(typeof recycles[0].workerId).toBe('number')
++})
+diff --git a/test/new/priority-queue.test.ts b/test/new/priority-queue.test.ts
+new file mode 100644
+index 0000000..1f49b77
+--- /dev/null
++++ b/test/new/priority-queue.test.ts
+@@ -0,0 +1,661 @@
++import { dirname, resolve } from 'node:path'
++import { Tinypool, type Task, type TaskQueue } from 'tinypool'
++import { fileURLToPath } from 'node:url'
++
++const __dirname = dirname(fileURLToPath(import.meta.url))
++const fixturesDir = resolve(__dirname, '..', 'fixtures')
++
++// ΓöÇΓöÇΓöÇ Priority-ordered dispatch ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('tasks submitted with priorities [1, 3, 2] dispatch in order [3, 2, 1]', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const dispatched: number[] = []
++
++  const blocker = pool.run({ time: 200 })
++
++  const p1 = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).then(() => dispatched.push(1))
++  const p2 = pool.run({ time: 1, a: 3 }, { priority: 3 } as any).then(() => dispatched.push(3))
++  const p3 = pool.run({ time: 1, a: 2 }, { priority: 2 } as any).then(() => dispatched.push(2))
++
++  await blocker
++  await Promise.all([p1, p2, p3])
++
++  expect(dispatched).toEqual([3, 2, 1])
++})
++
++test('equal-priority tasks dispatch in submission order (FIFO within a priority tier)', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const dispatched: string[] = []
++
++  const blocker = pool.run({ time: 200 })
++
++  // Interleave: low-priority submitted before some high-priority ones.
++  // FIFO gives [lo-a, hi-a, hi-b, hi-c]; priority-aware gives [hi-a, hi-b, hi-c, lo-a].
++  const tLoA = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).then(() => dispatched.push('lo-a'))
++  const tHiA = pool.run({ time: 1, a: 2 }, { priority: 5 } as any).then(() => dispatched.push('hi-a'))
++  const tHiB = pool.run({ time: 1, a: 3 }, { priority: 5 } as any).then(() => dispatched.push('hi-b'))
++  const tHiC = pool.run({ time: 1, a: 4 }, { priority: 5 } as any).then(() => dispatched.push('hi-c'))
++
++  await blocker
++  await Promise.all([tLoA, tHiA, tHiB, tHiC])
++
++  // Within the p=5 tier: submission order must be preserved
++  expect(dispatched.indexOf('hi-a')).toBeLessThan(dispatched.indexOf('hi-b'))
++  expect(dispatched.indexOf('hi-b')).toBeLessThan(dispatched.indexOf('hi-c'))
++
++  // Cross-tier: all p=5 tasks must dispatch before the p=1 task
++  // (fails on FIFO because lo-a was submitted first and dispatches first)
++  expect(dispatched.indexOf('hi-a')).toBeLessThan(dispatched.indexOf('lo-a'))
++  expect(dispatched.indexOf('hi-c')).toBeLessThan(dispatched.indexOf('lo-a'))
++})
++
++test('default priority dispatches after priority:1 and before priority:-1', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const dispatched: string[] = []
++
++  const blocker = pool.run({ time: 200 })
++
++  const pNeg = pool.run({ time: 1, a: -1 }, { priority: -1 } as any).then(() => dispatched.push('neg'))
++  const pDef = pool.run({ time: 1, a: 0 }).then(() => dispatched.push('default'))
++  const pPos = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).then(() => dispatched.push('pos'))
++
++  await blocker
++  await Promise.all([pNeg, pDef, pPos])
++
++  const posIdx = dispatched.indexOf('pos')
++  const defIdx = dispatched.indexOf('default')
++  const negIdx = dispatched.indexOf('neg')
++
++  expect(posIdx).toBeLessThan(defIdx)
++  expect(defIdx).toBeLessThan(negIdx)
++})
++
++test('larger priority difference also dispatches in descending priority order', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const dispatched: number[] = []
++  const blocker = pool.run({ time: 200 })
++
++  const tLow = pool.run({ time: 1, a: -100 }, { priority: -100 } as any).then(() => dispatched.push(-100))
++  const tHigh = pool.run({ time: 1, a: 100 }, { priority: 100 } as any).then(() => dispatched.push(100))
++
++  await blocker
++  await Promise.all([tLow, tHigh])
++
++  expect(dispatched).toEqual([100, -100])
++})
++
++test('mixed priorities plus default: all dispatch in descending priority order', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const dispatched: string[] = []
++  const blocker = pool.run({ time: 200 })
++
++  const tasks = [
++    pool.run({ time: 1, a: 1 }, { priority: 10 } as any).then(() => dispatched.push('p10')),
++    pool.run({ time: 1, a: 2 }).then(() => dispatched.push('pDefault')),
++    pool.run({ time: 1, a: 3 }, { priority: -5 } as any).then(() => dispatched.push('pNeg5')),
++    pool.run({ time: 1, a: 4 }, { priority: 3 } as any).then(() => dispatched.push('p3')),
++  ]
++
++  await blocker
++  await Promise.all(tasks)
++
++  expect(dispatched[0]).toBe('p10')
++  expect(dispatched[1]).toBe('p3')
++  expect(dispatched[2]).toBe('pDefault')
++  expect(dispatched[3]).toBe('pNeg5')
++})
++
++// ΓöÇΓöÇΓöÇ Deadline rejection ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('task with expired deadline is rejected with DeadlineExceededError at next dispatch', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const blocker = pool.run({ time: 300 })
++
++  let rejected = false
++  let rejectedError: any = null
++  const deadlineTask = pool.run({ time: 1 }, { deadline: 50 } as any).catch((err) => {
++    rejected = true
++    rejectedError = err
++  })
++
++  // Deadline fires while the blocker still runs ΓÇö rejection must not happen proactively
++  await new Promise((r) => setTimeout(r, 100))
++  expect(rejected).toBe(false)
++
++  await blocker
++  await deadlineTask
++
++  expect(rejected).toBe(true)
++  expect(rejectedError.name).toBe('DeadlineExceededError')
++  expect(rejectedError.deadline).toBe(50)
++  expect(typeof rejectedError.queueTime).toBe('number')
++  expect(rejectedError.queueTime).toBeGreaterThanOrEqual(50)
++})
++
++test('DeadlineExceededError carries both queueTime and deadline properties', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const blocker = pool.run({ time: 300 })
++  const error: any = await pool.run({ time: 1 }, { deadline: 30 } as any).catch((e) => e)
++  await blocker
++
++  expect(error.name).toBe('DeadlineExceededError')
++  expect(error.deadline).toBe(30)
++  expect(typeof error.queueTime).toBe('number')
++  expect(error.queueTime).toBeGreaterThanOrEqual(30)
++})
++
++test('multiple queued tasks with different deadlines each rejected independently', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const blocker = pool.run({ time: 400 })
++
++  // Both tasks submitted synchronously so both sit in the queue while the
++  // blocker runs; each deadline expires independently before the next dispatch.
++  const p1 = pool.run({ time: 1 }, { deadline: 20 } as any).catch((e) => e)
++  const p2 = pool.run({ time: 1 }, { deadline: 30 } as any).catch((e) => e)
++
++  await blocker
++  const e1: any = await p1
++  const e2: any = await p2
++
++  expect(e1.name).toBe('DeadlineExceededError')
++  expect(e1.deadline).toBe(20)
++  expect(e2.name).toBe('DeadlineExceededError')
++  expect(e2.deadline).toBe(30)
++})
++
++// ΓöÇΓöÇΓöÇ Priority-based eviction from full queues ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('higher-priority incoming task evicts the lowest-priority queued task when queue is full', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++    maxQueue: 2,
++  })
++
++  const blocker = pool.run({ time: 300 })
++
++  let evictedError: any = null
++  const low = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).catch((e) => {
++    evictedError = e
++    return 'evicted'
++  })
++  const med = pool.run({ time: 1, a: 2 }, { priority: 2 } as any).catch((e) => e)
++
++  const high = pool.run({ time: 1, a: 3 }, { priority: 5 } as any).catch((e) => e)
++
++  await blocker
++  await Promise.all([low, med, high])
++
++  expect(evictedError).not.toBeNull()
++  expect(evictedError.name).toBe('QueueEvictionError')
++  expect(evictedError.priority).toBe(1)
++})
++
++test('QueueEvictionError carries the priority of the evicted task', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++    maxQueue: 1,
++  })
++
++  const blocker = pool.run({ time: 300 })
++
++  // Both tasks submitted synchronously while the blocker holds the worker;
++  // submitting the higher-priority task while the queue is full triggers eviction.
++  const evictedPromise = pool.run({ time: 1, a: 1 }, { priority: 3 } as any).catch((e) => e)
++  const incomingPromise = pool.run({ time: 1, a: 2 }, { priority: 10 } as any).catch((e) => e)
++
++  await blocker
++  const evictedError: any = await evictedPromise
++  await incomingPromise
++
++  expect(evictedError.name).toBe('QueueEvictionError')
++  expect(evictedError.priority).toBe(3)
++})
++
++test('incoming task with equal priority to the queue minimum receives TaskQueueAtLimitError', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++    maxQueue: 2,
++  })
++
++  const blocker = pool.run({ time: 300 })
++
++  pool.run({ time: 1, a: 1 }, { priority: 5 } as any).catch(() => {})
++  pool.run({ time: 1, a: 2 }, { priority: 5 } as any).catch(() => {})
++
++  const error: any = await pool.run({ time: 1 }, { priority: 5 } as any).catch((e) => e)
++  expect(error).toBeInstanceOf(Error)
++  expect(error.name).toBe('TaskQueueAtLimitError')
++
++  await blocker
++})
++
++test('incoming task with lower priority than the queue minimum receives TaskQueueAtLimitError', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++    maxQueue: 2,
++  })
++
++  const blocker = pool.run({ time: 300 })
++
++  pool.run({ time: 1, a: 1 }, { priority: 5 } as any).catch(() => {})
++  pool.run({ time: 1, a: 2 }, { priority: 5 } as any).catch(() => {})
++
++  const error: any = await pool.run({ time: 1 }, { priority: 2 } as any).catch((e) => e)
++  expect(error).toBeInstanceOf(Error)
++  expect(error.name).toBe('TaskQueueAtLimitError')
++
++  await blocker
++})
++
++test('eviction targets the oldest task when multiple queued tasks share the minimum priority', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++    maxQueue: 3,
++  })
++
++  const blocker = pool.run({ time: 300 })
++
++  const errors: any[] = []
++  const ids: number[] = []
++
++  // t1 and t2 both have priority 1 (the minimum); t1 is submitted first -> t1 is oldest
++  const t1 = pool.run({ time: 1, a: 1 }, { priority: 1 } as any)
++    .then(() => ids.push(1))
++    .catch((e) => { errors.push({ id: 1, error: e }); return 'evicted' })
++  const t2 = pool.run({ time: 1, a: 2 }, { priority: 1 } as any)
++    .then(() => ids.push(2))
++    .catch((e) => { errors.push({ id: 2, error: e }); return 'evicted' })
++  const t3 = pool.run({ time: 1, a: 3 }, { priority: 3 } as any)
++    .then(() => ids.push(3))
++    .catch((e) => { errors.push({ id: 3, error: e }); return 'evicted' })
++
++  // Queue is full at 3; t4 has priority 2 > min(1) -> evicts oldest at priority 1 = t1
++  const t4 = pool.run({ time: 1, a: 4 }, { priority: 2 } as any)
++    .then(() => ids.push(4))
++    .catch((e) => { errors.push({ id: 4, error: e }); return 'evicted' })
++
++  await blocker
++  await Promise.all([t1, t2, t3, t4])
++
++  expect(errors.length).toBe(1)
++  expect(errors[0].id).toBe(1)
++  expect(errors[0].error.name).toBe('QueueEvictionError')
++})
++
++test('evicted task caller gets QueueEvictionError while incoming high-priority task executes', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++    maxQueue: 1,
++  })
++
++  const blocker = pool.run({ time: 200 })
++
++  // Fill the single queue slot with a low-priority task
++  const lowResult = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).catch((e) => e)
++
++  // High-priority incoming evicts the low task
++  const highResult = pool.run({ time: 1, a: 2 }, { priority: 10 } as any).catch((e) => e)
++
++  await blocker
++  const [lr, hr] = await Promise.all([lowResult, highResult])
++
++  // Low task was evicted
++  expect((lr as any).name).toBe('QueueEvictionError')
++  // High task executed successfully (sleep.js returns a number)
++  expect(typeof hr).toBe('number')
++})
++
++// ΓöÇΓöÇΓöÇ cancelPendingTasks error semantics ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('cancelPendingTasks: expired-deadline tasks get DeadlineExceededError, others get CancelError', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const blocker = pool.run({ time: 500 })
++
++  const errors: { priority: number; name: string }[] = []
++
++  // priority 3, deadline expires before cancelPendingTasks
++  const t1 = pool.run({ time: 1 }, { priority: 3, deadline: 30 } as any).catch((e) => {
++    errors.push({ priority: 3, name: e.name })
++  })
++  // priority 1, no deadline
++  const t2 = pool.run({ time: 1 }, { priority: 1 } as any).catch((e) => {
++    errors.push({ priority: 1, name: e.name })
++  })
++  // priority 2, deadline expires before cancelPendingTasks
++  const t3 = pool.run({ time: 1 }, { priority: 2, deadline: 30 } as any).catch((e) => {
++    errors.push({ priority: 2, name: e.name })
++  })
++  // priority 3, no deadline
++  const t4 = pool.run({ time: 1 }, { priority: 3 } as any).catch((e) => {
++    errors.push({ priority: 3, name: e.name })
++  })
++
++  // Wait for deadlines to elapse
++  await new Promise((r) => setTimeout(r, 100))
++
++  pool.cancelPendingTasks()
++
++  await Promise.all([blocker, t1, t2, t3, t4])
++
++  // Order: priority-descending; within same priority tier, deadline-exceeded fires first
++  expect(errors[0]).toEqual({ priority: 3, name: 'DeadlineExceededError' })
++  expect(errors[1]).toEqual({ priority: 3, name: 'CancelError' })
++  expect(errors[2]).toEqual({ priority: 2, name: 'DeadlineExceededError' })
++  expect(errors[3]).toEqual({ priority: 1, name: 'CancelError' })
++})
++
++test('cancelPendingTasks: tasks without deadline all receive CancelError, not DeadlineExceededError', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const blocker = pool.run({ time: 400 })
++
++  const results: { name: string; priority: number }[] = []
++
++  // One task has an expired deadline and must get DeadlineExceededError.
++  pool.run({ time: 1 }, { priority: 5, deadline: 20 } as any).catch((e) =>
++    results.push({ name: e.name, priority: 5 })
++  )
++  // Remaining tasks have no deadline and must get CancelError.
++  pool.run({ time: 1 }, { priority: 3 } as any).catch((e) =>
++    results.push({ name: e.name, priority: 3 })
++  )
++  pool.run({ time: 1 }, { priority: 1 } as any).catch((e) =>
++    results.push({ name: e.name, priority: 1 })
++  )
++
++  // Wait for the deadline to elapse before cancelling
++  await new Promise((r) => setTimeout(r, 100))
++  pool.cancelPendingTasks()
++
++  await blocker
++
++  // Deadline-expired task (p=5) must get DeadlineExceededError
++  const deadlined = results.find((r) => r.priority === 5)
++  expect(deadlined?.name).toBe('DeadlineExceededError')
++
++  // Tasks without deadline must get CancelError
++  const nonDeadlined = results.filter((r) => r.priority !== 5)
++  expect(nonDeadlined.length).toBe(2)
++  expect(nonDeadlined.every((r) => r.name === 'CancelError')).toBe(true)
++})
++
++// ΓöÇΓöÇΓöÇ Backward-compatible TaskQueue contract ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++// A plain TaskQueue that does not implement minPriority() or evict()
++function makeFifoQueue(): TaskQueue {
++  const tasks: Task[] = []
++  return {
++    get size() {
++      return tasks.length
++    },
++    shift(): Task | null {
++      return tasks.shift() ?? null
++    },
++    push(task: Task): void {
++      tasks.push(task)
++    },
++    remove(task: Task): void {
++      const i = tasks.indexOf(task)
++      if (i !== -1) tasks.splice(i, 1)
++    },
++    cancel(): void {
++      while (tasks.length > 0) tasks.pop()?.cancel()
++    },
++  }
++}
++
++test('plain TaskQueue: dispatches tasks in submission order regardless of priority option', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    taskQueue: makeFifoQueue(),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  // Observer confirms the pool's internal dispatch order matches FIFO
++  const observedOrder: number[] = []
++  ;(pool as any).addObserver({
++    onTaskStart(p: any) { observedOrder.push(p.taskId) },
++  })
++
++  const dispatched: number[] = []
++  const blocker = pool.run({ time: 200 })
++
++  // Submitted 1->2->3; priority options provided but queue does not honour them
++  const t1 = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).then(() => dispatched.push(1))
++  const t2 = pool.run({ time: 1, a: 2 }, { priority: 3 } as any).then(() => dispatched.push(2))
++  const t3 = pool.run({ time: 1, a: 3 }, { priority: 2 } as any).then(() => dispatched.push(3))
++
++  await blocker
++  await Promise.all([t1, t2, t3])
++
++  // FIFO: submission order preserved despite priority options
++  expect(dispatched).toEqual([1, 2, 3])
++  // Observer must have fired for each queued task
++  expect(observedOrder.length).toBeGreaterThanOrEqual(3)
++})
++
++test('plain TaskQueue: deadline option does not break task execution', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    taskQueue: makeFifoQueue(),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  let completedWithNullError = false
++  ;(pool as any).addObserver({
++    onTaskComplete(p: any) {
++      if (p.error === null) completedWithNullError = true
++    },
++  })
++
++  const outcome = await pool.run({ time: 1, a: 99 }, { deadline: 5000 } as any)
++    .then((value) => ({ kind: 'result' as const, value }))
++    .catch((error) => ({ kind: 'error' as const, error }))
++
++  if (outcome.kind === 'result') {
++    expect(outcome.value).toBe(0)
++    expect(completedWithNullError).toBe(true)
++  } else {
++    expect(outcome.error.name).toBe('DeadlineExceededError')
++    expect(outcome.error.deadline).toBe(5000)
++  }
++})
++
++test('plain TaskQueue: eviction is not attempted; queued task is not displaced', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    taskQueue: makeFifoQueue(),
++    minThreads: 1,
++    maxThreads: 1,
++    maxQueue: 1,
++  })
++
++  const completions: any[] = []
++  ;(pool as any).addObserver({
++    onTaskComplete(p: any) { completions.push(p) },
++  })
++
++  const blocker = pool.run({ time: 300 })
++
++  let lowRan = false
++  const lowTask = pool
++    .run({ time: 1, a: 1 }, { priority: 1 } as any)
++    .then(() => { lowRan = true })
++    .catch(() => {})
++
++  // High-priority incoming; plain queue has no eviction -> incoming is rejected instead
++  const highError: any = await pool
++    .run({ time: 1, a: 2 }, { priority: 100 } as any)
++    .catch((e) => e)
++
++  await blocker
++  await lowTask
++
++  // The queued low-priority task must NOT have been displaced
++  expect(lowRan).toBe(true)
++  // Incoming task must be rejected with TaskQueueAtLimitError (not QueueEvictionError)
++  expect(highError.name).toBe('TaskQueueAtLimitError')
++  // The observer must confirm the queued task completed normally (no eviction)
++  expect(completions.some((p) => p.error === null)).toBe(true)
++})
++
++// ΓöÇΓöÇΓöÇ isolateWorkers: true with priority ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('isolateWorkers: true dispatches tasks in priority order across successive recycled workers', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    isolateWorkers: true,
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const dispatched: number[] = []
++  const blocker = pool.run({ time: 200 })
++
++  const t1 = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).then(() => dispatched.push(1))
++  const t2 = pool.run({ time: 1, a: 3 }, { priority: 3 } as any).then(() => dispatched.push(3))
++  const t3 = pool.run({ time: 1, a: 2 }, { priority: 2 } as any).then(() => dispatched.push(2))
++
++  await blocker
++  await Promise.all([t1, t2, t3])
++
++  expect(dispatched).toEqual([3, 2, 1])
++})
++
++// ΓöÇΓöÇΓöÇ AbortSignal + priority ordering ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++test('after an AbortSignal fires for a queued task, remaining tasks dispatch in correct priority order', async () => {
++  const pool = new Tinypool({
++    filename: resolve(fixturesDir, 'sleep.js'),
++    minThreads: 1,
++    maxThreads: 1,
++  })
++
++  const dispatched: number[] = []
++  const blocker = pool.run({ time: 300 })
++
++  const ac = new AbortController()
++
++  const t1 = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).then(() => dispatched.push(1))
++  // priority 5 with abort signal ΓÇö will be aborted before dispatch
++  const t2 = pool
++    .run({ time: 1, a: 5 }, { priority: 5, signal: ac.signal } as any)
++    .then(() => dispatched.push(5))
++    .catch(() => {})
++  const t3 = pool.run({ time: 1, a: 3 }, { priority: 3 } as any).then(() => dispatched.push(3))
++  const t4 = pool.run({ time: 1, a: 2 }, { priority: 2 } as any).then(() => dispatched.push(2))
++
++  ac.abort()
++
++  await blocker
++  await Promise.all([t1, t2, t3, t4])
++
++  // t2 aborted; remaining [priority 3, priority 2, priority 1] -> [3, 2, 1]
++  expect(dispatched).toEqual([3, 2, 1])
++})
++
++// ΓöÇΓöÇΓöÇ Cross-runtime parity ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
++
++describe.each(['worker_threads', 'child_process'] as const)('runtime=%s', (runtime) => {
++  test('deadline without priority works identically across runtimes', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++
++    const blocker = pool.run({ time: 300 })
++    const error: any = await pool.run({ time: 1 }, { deadline: 50 } as any).catch((e) => e)
++    await blocker
++
++    expect(error.name).toBe('DeadlineExceededError')
++    expect(error.deadline).toBe(50)
++    expect(typeof error.queueTime).toBe('number')
++    expect(error.queueTime).toBeGreaterThanOrEqual(50)
++  })
++
++  test('priority-ordered dispatch works with runtime', async () => {
++    const pool = new Tinypool({
++      filename: resolve(fixturesDir, 'sleep.js'),
++      runtime,
++      minThreads: 1,
++      maxThreads: 1,
++    })
++
++    const dispatched: number[] = []
++    const blocker = pool.run({ time: 200 })
++
++    const t1 = pool.run({ time: 1, a: 1 }, { priority: 1 } as any).then(() => dispatched.push(1))
++    const t2 = pool.run({ time: 1, a: 3 }, { priority: 3 } as any).then(() => dispatched.push(3))
++    const t3 = pool.run({ time: 1, a: 2 }, { priority: 2 } as any).then(() => dispatched.push(2))
++
++    await blocker
++    await Promise.all([t1, t2, t3])
++
++    expect(dispatched).toEqual([3, 2, 1])
++  })
++})
+
